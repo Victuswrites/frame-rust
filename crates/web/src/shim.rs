@@ -202,7 +202,7 @@ pub fn build_preload_shim_js_with_options(
     initialUserProps: {initial_user_props_json},
     initialGeneralProps: {initial_general_props_json},
     initialDelivered: false,
-    hasMouseMoveListener: false,
+    notifiedMouseListener: false,
     paused: false,
     muted: false,
     targetFps: 30,
@@ -346,14 +346,19 @@ pub fn build_preload_shim_js_with_options(
     }};
   }}
 
-  // Track whether the wallpaper actually registers a `mousemove` listener so we never
-  // wake heavy SPA frameworks (e.g. Angular Zone.js) or force DOM reflows on mouse moves
-  // when a web wallpaper does not listen for cursor input.
+  // Only request raw button/wheel capture for interactive wallpapers. Chromium
+  // handles hit testing, hover, pointer events and default actions in the view.
+  function notifyMouse() {{
+    if (!state.notifiedMouseListener) {{
+      state.notifiedMouseListener = true;
+      __notifyHostListener("mouse");
+    }}
+  }}
   try {{
     const origAdd = EventTarget.prototype.addEventListener;
     EventTarget.prototype.addEventListener = function(type, listener, options) {{
-      if (type === "mousemove" || type === "pointermove") {{
-        state.hasMouseMoveListener = true;
+      if (!state.notifiedMouseListener && /^(click|dblclick|mouse(down|up)|pointer(down|up)|wheel)$/.test(type)) {{
+        notifyMouse();
       }}
       return origAdd.call(this, type, listener, options);
     }};
@@ -626,22 +631,15 @@ pub fn build_preload_shim_js_with_options(
       state.lastMediaThumbnail = ev;
       for (const cb of state.mediaThumbnailListeners) {{ try {{ cb(ev); }} catch (_) {{}} }}
     }},
-    dispatchMouseMove: function(clientX, clientY) {{
-      if (!state.hasMouseMoveListener && typeof window.onmousemove !== "function" && !(document.body && typeof document.body.onmousemove === "function")) {{
-        return;
-      }}
-      const ev = new MouseEvent("mousemove", {{
-        bubbles: true,
-        cancelable: true,
-        clientX: clientX,
-        clientY: clientY,
-      }});
-      window.dispatchEvent(ev);
-    }},
   }};
 
   // Notify host once the document finishes parsing so Rust knows the bridge is live.
   document.addEventListener("DOMContentLoaded", function() {{
+    if (window.onclick || window.onpointerdown || window.onmousedown || document.onclick ||
+        document.onpointerdown || document.onmousedown ||
+        document.querySelector("button, a[href], input, select, textarea, [onclick], [onpointerdown], [onmousedown], [onwheel]")) {{
+      notifyMouse();
+    }}
     if (window.ipc && typeof window.ipc.postMessage === "function") {{
       window.ipc.postMessage(JSON.stringify({{ type: "domReady" }}));
     }}
@@ -857,7 +855,7 @@ mod tests {
         assert!(shim.contains("wallpaperRequestRandomFileForProperty"));
         assert!(shim.contains("PLAYBACK_PLAYING: 1"));
         assert!(shim.contains(r#"Object.defineProperty(window, "wallpaperPropertyListener""#));
-        assert!(shim.contains("hasMouseMoveListener"));
+        assert!(shim.contains(r#"__notifyHostListener("mouse")"#));
         assert!(!shim.contains("elementFromPoint"));
 
         let samples = [0.25f32; 128];

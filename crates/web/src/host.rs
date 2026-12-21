@@ -7,6 +7,11 @@ use std::sync::{Arc, Mutex};
 use frame_scene::WallpaperProject;
 use raw_window_handle::HasWindowHandle;
 use serde_json::Value;
+use webview2_com::{
+    CallDevToolsProtocolMethodCompletedHandler,
+    Microsoft::Web::WebView2::Win32::ICoreWebView2Controller3,
+};
+use windows_core::{HSTRING, Interface, w};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{
     MemoryUsageLevel, Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows,
@@ -69,11 +74,74 @@ pub struct WebWallpaperConfig {
     pub high_perf_gpu: bool,
 }
 
+/// Mouse input in monitor-local physical pixels. WebView2 performs DOM hit testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebMouseEvent {
+    Move,
+    LeftDown,
+    LeftUp,
+    Wheel(i16),
+}
+
+#[derive(Clone, Copy, Default)]
+struct MouseState {
+    position: Option<(i32, i32)>,
+    held: bool,
+}
+
+impl MouseState {
+    fn update(&mut self, position: (i32, i32), event: WebMouseEvent) -> Option<bool> {
+        match event {
+            WebMouseEvent::Move if self.position == Some(position) => return None,
+            WebMouseEvent::LeftDown if self.held => return None,
+            WebMouseEvent::LeftUp if !self.held => return None,
+            WebMouseEvent::LeftDown => self.held = true,
+            WebMouseEvent::LeftUp => self.held = false,
+            _ => {}
+        }
+        self.position = Some(position);
+        Some(self.held)
+    }
+}
+
+fn mouse_params((x, y): (i32, i32), scale: f64, event: WebMouseEvent, held: bool) -> Value {
+    let mut params = serde_json::json!({
+        "x": f64::from(x) / scale,
+        "y": f64::from(y) / scale,
+        "buttons": u8::from(held),
+    });
+    match event {
+        WebMouseEvent::Move => {
+            params["type"] = "mouseMoved".into();
+            if held {
+                params["button"] = "left".into();
+            }
+        }
+        WebMouseEvent::LeftDown | WebMouseEvent::LeftUp => {
+            params["type"] = if held {
+                "mousePressed"
+            } else {
+                "mouseReleased"
+            }
+            .into();
+            params["button"] = "left".into();
+            params["clickCount"] = 1.into();
+        }
+        WebMouseEvent::Wheel(delta) => {
+            params["type"] = "mouseWheel".into();
+            params["deltaX"] = 0.into();
+            params["deltaY"] = (-i32::from(delta)).into();
+        }
+    }
+    params
+}
+
 /// Hosted WebView2 child view rendering a Wallpaper Engine HTML/JS wallpaper inside a monitor HWND.
 pub struct WebWallpaperView {
     // Field declaration order matters: drop `webview` before `_web_context`.
     webview: WebView,
     _web_context: WebContext,
+    mouse: MouseState,
     paused: bool,
     muted: bool,
     wants_audio: bool,
@@ -248,6 +316,7 @@ impl WebWallpaperView {
         Ok(Self {
             webview,
             _web_context: web_context,
+            mouse: MouseState::default(),
             paused: false,
             muted: config.muted,
             wants_audio: false,
@@ -277,6 +346,9 @@ impl WebWallpaperView {
     pub fn set_paused(&mut self, paused: bool) -> Result<()> {
         if self.paused == paused {
             return Ok(());
+        }
+        if paused && let Err(err) = self.mouse_leave() {
+            tracing::warn!(error = %err, "could not clear mouse before pausing");
         }
         let js = build_set_paused_js(paused);
         let _ = self.webview.evaluate_script(&js);
@@ -347,6 +419,7 @@ impl WebWallpaperView {
         for msg in &messages {
             match msg {
                 WebIpcMessage::DomReady => {
+                    self.mouse = MouseState::default();
                     self.needs_media_resync = true;
                 }
                 WebIpcMessage::ListenerRegistered { kind } => match kind.as_str() {
@@ -479,14 +552,60 @@ impl WebWallpaperView {
             .map_err(|e| WebError::WebView(e.to_string()))
     }
 
-    /// Forwards a monitor-local mouse move event into the DOM for interactive wallpapers.
-    pub fn forward_mouse_move(&self, local_x: i32, local_y: i32) -> Result<()> {
-        let js = format!(
-            "window.__frameBridge && window.__frameBridge.dispatchMouseMove({local_x}, {local_y});"
-        );
-        self.webview
-            .evaluate_script(&js)
-            .map_err(|e| WebError::WebView(e.to_string()))
+    /// Send mouse input directly to this WebView, without activating the wallpaper HWND.
+    pub fn forward_mouse(&mut self, position: (i32, i32), event: WebMouseEvent) -> Result<()> {
+        if self.paused {
+            return Ok(());
+        }
+        let mut next = self.mouse;
+        if let Some(held) = next.update(position, event) {
+            self.send_mouse(position, event, held)
+                .map_err(|e| WebError::WebView(e.to_string()))?;
+            self.mouse = next;
+        }
+        Ok(())
+    }
+
+    /// Clear hover and end any drag outside the viewport, without clicking the old target.
+    pub fn mouse_leave(&mut self) -> Result<()> {
+        if self.mouse.position.is_some() {
+            self.forward_mouse((-32, -32), WebMouseEvent::Move)?;
+            self.forward_mouse((-32, -32), WebMouseEvent::LeftUp)?;
+            self.mouse = MouseState::default();
+        }
+        Ok(())
+    }
+
+    fn send_mouse(
+        &self,
+        position: (i32, i32),
+        event: WebMouseEvent,
+        held: bool,
+    ) -> windows_core::Result<()> {
+        let controller = self.webview.controller();
+        let mut scale = 1.0;
+        let mut zoom = 1.0;
+        // SAFETY: Called on the WebView's owning STA with live controller and writable
+        // scale outputs. WebView2 copies the method and JSON strings during this call.
+        unsafe {
+            controller
+                .cast::<ICoreWebView2Controller3>()?
+                .RasterizationScale(&mut scale)?;
+            controller.ZoomFactor(&mut zoom)?;
+            let params = mouse_params(position, scale * zoom, event, held);
+            let callback =
+                CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|result, _| {
+                    if let Err(err) = result {
+                        tracing::warn!(error = %err, "WebView2 mouse dispatch failed");
+                    }
+                    Ok(())
+                }));
+            controller.CoreWebView2()?.CallDevToolsProtocolMethod(
+                w!("Input.dispatchMouseEvent"),
+                &HSTRING::from(params.to_string()),
+                &callback,
+            )
+        }
     }
 }
 
@@ -529,4 +648,38 @@ pub fn resolve_web_wallpaper_input(
     }
 
     Err(WebError::EntryNotFound(input.to_path_buf()))
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::{MouseState, WebMouseEvent::*, mouse_params};
+
+    #[test]
+    fn deduplicates_moves_but_preserves_quick_clicks_and_drags() {
+        let mut mouse = MouseState::default();
+        let p = (42, 28);
+        assert_eq!(mouse.update(p, Move), Some(false));
+        assert_eq!(mouse.update(p, Move), None);
+        assert_eq!(mouse.update(p, LeftUp), None);
+        for _ in 0..2 {
+            assert_eq!(mouse.update(p, LeftDown), Some(true));
+            assert_eq!(mouse.update(p, LeftUp), Some(false));
+        }
+        assert_eq!(mouse.update(p, LeftDown), Some(true));
+        assert_eq!(mouse.update((43, 29), Move), Some(true));
+        assert_eq!(mouse.update((43, 29), LeftUp), Some(false));
+    }
+
+    #[test]
+    fn maps_physical_pixels_buttons_and_wheel_to_browser_units() {
+        let p = (150, 90);
+        let drag = mouse_params(p, 1.5, Move, true);
+        assert_eq!(drag["x"], 100.0);
+        assert_eq!(drag["y"], 60.0);
+        assert_eq!(drag["buttons"], 1);
+        assert_eq!(mouse_params(p, 1.0, LeftDown, true)["type"], "mousePressed");
+        assert_eq!(mouse_params(p, 1.0, LeftUp, false)["buttons"], 0);
+        assert_eq!(mouse_params(p, 1.0, Wheel(-120), false)["deltaY"], 120);
+        assert_eq!(mouse_params(p, 1.0, Wheel(30), false)["deltaY"], -30);
+    }
 }
