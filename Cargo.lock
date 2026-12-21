@@ -852,6 +852,8 @@ dependencies = [
  "raw-window-handle",
  "serde_json",
  "tracing",
+ "webview2-com",
+ "windows-core 0.62.2",
  "wry",
 ]
 

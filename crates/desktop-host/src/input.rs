@@ -11,7 +11,7 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, RI_MOUSE_LEFT_BUTTON_DOWN,
-    RI_MOUSE_LEFT_BUTTON_UP, WindowFromPoint,
+    RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_WHEEL, WindowFromPoint,
 };
 
 use crate::error::{Result, win32_err};
@@ -33,8 +33,7 @@ pub struct CursorSnapshot {
     pub local_px: (i32, i32),
     /// Normalized cursor position in `[0.0, 1.0] x [0.0, 1.0]`.
     pub normalized_xy: (f32, f32),
-    /// Whether the window directly under the cursor belongs to the desktop shell
-    /// (`SysListView32`, `SHELLDLL_DefView`, `WorkerW`, `Progman`).
+    /// Whether the top-level window under the cursor is a desktop host.
     pub over_desktop: bool,
 }
 
@@ -153,6 +152,12 @@ pub fn poll_left_mouse_button() -> (bool, bool) {
 /// Returns `(left_down, left_up)` without allocating or blocking the Win32 input queue.
 #[must_use]
 pub fn decode_raw_mouse_buttons(lparam: LPARAM) -> (bool, bool) {
+    let (down, up, _) = decode_raw_mouse(lparam);
+    (down, up)
+}
+
+/// Primary button edges and signed vertical wheel delta in Windows units.
+pub(crate) fn decode_raw_mouse(lparam: LPARAM) -> (bool, bool, i16) {
     let mut raw = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     let hraw = HRAWINPUT(lparam.0 as *mut _);
@@ -168,14 +173,22 @@ pub fn decode_raw_mouse_buttons(lparam: LPARAM) -> (bool, bool) {
         )
     };
     if written == u32::MAX || written == 0 || raw.header.dwType != RIM_TYPEMOUSE.0 {
-        return (false, false);
+        return (false, false, 0);
     }
     // SAFETY: `raw.header.dwType == RIM_TYPEMOUSE.0` guarantees the `mouse` union field is active,
     // and `usButtonFlags` is valid for standard `RAWMOUSE` packets.
-    let btn_flags = unsafe { raw.data.mouse.Anonymous.Anonymous.usButtonFlags };
-    let left_down = (u32::from(btn_flags) & RI_MOUSE_LEFT_BUTTON_DOWN) != 0;
-    let left_up = (u32::from(btn_flags) & RI_MOUSE_LEFT_BUTTON_UP) != 0;
-    (left_down, left_up)
+    let buttons = unsafe { raw.data.mouse.Anonymous.Anonymous };
+    let flags = u32::from(buttons.usButtonFlags);
+    let wheel = if flags & RI_MOUSE_WHEEL != 0 {
+        buttons.usButtonData as i16
+    } else {
+        0
+    };
+    (
+        flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0,
+        flags & RI_MOUSE_LEFT_BUTTON_UP != 0,
+        wheel,
+    )
 }
 
 #[inline]
@@ -202,46 +215,27 @@ fn hwnd_is_desktop_class(hwnd: HWND) -> bool {
     let mut buf = [0u16; 128];
     // SAFETY: `buf` is valid writable UTF-16 memory for `GetClassNameW`.
     let len = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
-    let cls = &buf[..len];
-    utf16_eq_ascii(cls, "SysListView32")
-        || utf16_eq_ascii(cls, "SHELLDLL_DefView")
-        || utf16_eq_ascii(cls, "WorkerW")
+    is_desktop_root(&buf[..len])
+}
+
+fn is_desktop_root(cls: &[u16]) -> bool {
+    utf16_eq_ascii(cls, "WorkerW")
         || utf16_eq_ascii(cls, "Progman")
-        || utf16_eq_ascii(cls, "DirectUIHWND")
-        || utf16_eq_ascii(cls, "FolderView")
         || utf16_starts_with_ascii(cls, "FrameRustWallpaperWindow")
+        || utf16_starts_with_ascii(cls, "FrameRustSynthetic24h2_")
 }
 
-#[cfg(test)]
-fn is_desktop_class(cls: &str) -> bool {
-    matches!(
-        cls,
-        "SysListView32"
-            | "SHELLDLL_DefView"
-            | "WorkerW"
-            | "Progman"
-            | "DirectUIHWND"
-            | "FolderView"
-    ) || cls.starts_with("FrameRustWallpaperWindow")
-}
-
-fn is_point_over_desktop(pt: POINT) -> bool {
+pub(crate) fn is_point_over_desktop(pt: POINT) -> bool {
     // SAFETY: `WindowFromPoint` returns the window under `pt` (or null).
     let hwnd = unsafe { WindowFromPoint(pt) };
     if hwnd.0.is_null() {
         return false;
     }
-    if hwnd_is_desktop_class(hwnd) {
-        return true;
-    }
-    // On Windows 11 24H2, desktop shell surfaces can introduce child windows nested inside
-    // `Progman` or `WorkerW`; verify the top-level ancestor as well.
-    // SAFETY: `hwnd` is a non-null window handle returned by `WindowFromPoint`.
+    // Explorer folders and other apps also use SysListView32 and DirectUIHWND.
+    // Only accept children rooted at a desktop host, never a folder's client area.
+    // SAFETY: hwnd is a non-null window returned by WindowFromPoint.
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    if !root.0.is_null() && root != hwnd {
-        return hwnd_is_desktop_class(root);
-    }
-    false
+    !root.0.is_null() && hwnd_is_desktop_class(root)
 }
 
 #[cfg(test)]
@@ -286,14 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn recognizes_win10_win11_24h2_and_embedded_wallpaper_desktop_classes() {
-        assert!(is_desktop_class("SysListView32"));
-        assert!(is_desktop_class("SHELLDLL_DefView"));
-        assert!(is_desktop_class("Progman"));
-        assert!(is_desktop_class("WorkerW"));
-        assert!(is_desktop_class("FolderView"));
-        assert!(is_desktop_class("FrameRustWallpaperWindow_1"));
-        assert!(!is_desktop_class("Chrome_WidgetWin_1"));
-        assert!(!is_desktop_class("Notepad"));
+    fn accepts_desktop_roots_but_not_explorer_or_shared_controls() {
+        let check = |name: &str| is_desktop_root(&name.encode_utf16().collect::<Vec<_>>());
+        assert!(check("Progman"));
+        assert!(check("WorkerW"));
+        assert!(check("FrameRustWallpaperWindow_1"));
+        assert!(check("FrameRustSynthetic24h2_1"));
+        assert!(!check("CabinetWClass"));
+        assert!(!check("DirectUIHWND"));
+        assert!(!check("SysListView32"));
+        assert!(!check("Chrome_WidgetWin_1"));
     }
 }

@@ -3,11 +3,12 @@
 //! `WM_INPUT`, `WM_POWERBROADCAST`, `WM_WTSSESSION_CHANGE`), per-monitor embedded
 //! windows, zero-busy-spin waiting, and clean exit restoration.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::RegisterPowerSettingNotification;
 use windows::Win32::System::RemoteDesktop::{
@@ -15,11 +16,11 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW, SetWindowLongPtrW,
-    TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT, WM_POWERBROADCAST, WM_QUIT,
-    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
-    WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    GetMessagePos, GetWindowLongPtrW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+    PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW, RegisterWindowMessageW,
+    SetWindowLongPtrW, TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_INPUT,
+    WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -27,7 +28,10 @@ use crate::embed::{
     DesktopEmbedTarget, SurfaceCompositionHint, probe_and_prepare_desktop, refresh_desktop_surface,
 };
 use crate::error::{DesktopHostError, Result, last_win32_err, win32_err};
-use crate::input::{CursorSnapshot, decode_raw_mouse_buttons, register_raw_mouse_input};
+use crate::input::{
+    CursorSnapshot, decode_raw_mouse, is_point_over_desktop, project_cursor_to_monitors,
+    register_raw_mouse_input,
+};
 use crate::monitor::{
     MonitorInfo, MonitorTopologyDiff, PixelRect, enable_per_monitor_dpi_awareness,
     enumerate_monitors,
@@ -52,6 +56,7 @@ struct ObserverFlags {
     display_changed: AtomicBool,
     explorer_restarted: AtomicBool,
     cursor_dirty: AtomicBool,
+    mouse_actions: RefCell<Option<Vec<(POINT, MouseAction)>>>,
     raw_lbutton_downs: AtomicU32,
     raw_lbutton_ups: AtomicU32,
     power_changed: AtomicBool,
@@ -66,6 +71,7 @@ impl ObserverFlags {
             display_changed: AtomicBool::new(false),
             explorer_restarted: AtomicBool::new(false),
             cursor_dirty: AtomicBool::new(false),
+            mouse_actions: RefCell::new(None),
             raw_lbutton_downs: AtomicU32::new(0),
             raw_lbutton_ups: AtomicU32::new(0),
             power_changed: AtomicBool::new(false),
@@ -73,6 +79,15 @@ impl ObserverFlags {
             quit_requested: AtomicBool::new(false),
         }
     }
+}
+
+/// Discrete mouse input delivered independently of the render frame rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseAction {
+    LeftDown,
+    LeftUp,
+    /// Signed vertical wheel delta, 120 units per notch.
+    Wheel(i16),
 }
 
 /// High-level events produced by [`DesktopHost::poll_events`].
@@ -84,6 +99,8 @@ pub struct HostFrameEvents {
     pub explorer_reattached: bool,
     /// Latest cursor snapshot if the cursor moved or changed monitor.
     pub cursor: Option<CursorSnapshot>,
+    /// Ordered actions with their desktop hit, or None outside the active desktop.
+    pub mouse_actions: Vec<(Option<CursorSnapshot>, MouseAction)>,
     /// Current per-monitor pause reasons keyed by monitor device name.
     pub pause_states: Arc<HashMap<String, PauseReason>>,
     /// `true` if a user-defined per-app rule requests muting audio while the current foreground
@@ -319,6 +336,13 @@ impl DesktopHost {
         register_raw_mouse_input(self.observer_hwnd.raw())
     }
 
+    /// Keep button and wheel messages in order while leaving movement on the paced tick.
+    pub fn enable_mouse_actions(&self) -> Result<()> {
+        self.enable_raw_mouse_input_now()?;
+        *self.flags.mouse_actions.borrow_mut() = Some(Vec::new());
+        Ok(())
+    }
+
     /// Drains hardware-latched primary mouse button `(downs, ups)` captured via `WM_INPUT`
     /// since the previous call so fast desktop clicks are never dropped or stolen by other apps.
     #[must_use]
@@ -369,6 +393,22 @@ impl DesktopHost {
             out.topology_diff = self.reconcile_monitors()?;
         }
 
+        let actions = self
+            .flags
+            .mouse_actions
+            .borrow_mut()
+            .as_mut()
+            .map(std::mem::take);
+        if let Some(actions) = actions {
+            for (pt, action) in actions {
+                let cursor = if is_point_over_desktop(pt) {
+                    project_cursor_to_monitors(pt.x, pt.y, true, &self.monitors_cache)
+                } else {
+                    None
+                };
+                out.mouse_actions.push((cursor, action));
+            }
+        }
         if self.flags.cursor_dirty.swap(false, Ordering::AcqRel) {
             crate::input::sample_cursor_snapshot_into(&mut self.last_cursor, &self.monitors_cache);
             out.cursor = self.last_cursor.clone();
@@ -584,13 +624,34 @@ unsafe extern "system" fn observer_wnd_proc(
                     flags.display_changed.store(true, Ordering::Release);
                 }
                 WM_INPUT => {
-                    flags.cursor_dirty.store(true, Ordering::Release);
-                    let (left_down, left_up) = decode_raw_mouse_buttons(lparam);
-                    if left_down {
-                        flags.raw_lbutton_downs.fetch_add(1, Ordering::AcqRel);
-                    }
-                    if left_up {
-                        flags.raw_lbutton_ups.fetch_add(1, Ordering::AcqRel);
+                    let (down, up, wheel) = decode_raw_mouse(lparam);
+                    if let Some(actions) = flags.mouse_actions.borrow_mut().as_mut() {
+                        if down || up || wheel != 0 {
+                            // SAFETY: Read the screen coordinates of the message just dequeued
+                            // on this observer thread. Sign-extend for monitors left of primary.
+                            let pos = unsafe { GetMessagePos() };
+                            let pt = POINT {
+                                x: pos as i16 as i32,
+                                y: (pos >> 16) as i16 as i32,
+                            };
+                            if down {
+                                actions.push((pt, MouseAction::LeftDown));
+                            }
+                            if up {
+                                actions.push((pt, MouseAction::LeftUp));
+                            }
+                            if wheel != 0 {
+                                actions.push((pt, MouseAction::Wheel(wheel)));
+                            }
+                        }
+                    } else {
+                        flags.cursor_dirty.store(true, Ordering::Release);
+                        if down {
+                            flags.raw_lbutton_downs.fetch_add(1, Ordering::AcqRel);
+                        }
+                        if up {
+                            flags.raw_lbutton_ups.fetch_add(1, Ordering::AcqRel);
+                        }
                     }
                 }
                 WM_POWERBROADCAST => {

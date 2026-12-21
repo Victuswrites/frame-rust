@@ -12,11 +12,13 @@ use frame_audio::{
     MediaMetadataSnapshot, MediaPlaybackState as AudioMediaPlaybackState, OtherAudioMonitor,
     SmtcMediaMonitor, WasapiLoopbackCapture,
 };
+use frame_desktop_host::host::MouseAction;
 use frame_desktop_host::{
-    DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy, SurfaceCompositionHint,
-    enable_per_monitor_dpi_awareness,
+    CursorSnapshot, DesktopHost, DesktopHostConfig, FullscreenPauseScope, PausePolicy,
+    SurfaceCompositionHint, enable_per_monitor_dpi_awareness,
 };
 use frame_scene::WallpaperType;
+use frame_web::host::WebMouseEvent;
 use frame_web::{
     MediaPlaybackState, MediaPropertiesEvent, MediaTimelineEvent, WebIpcMessage,
     WebWallpaperConfig, WebWallpaperView, resolve_web_wallpaper_input,
@@ -107,8 +109,8 @@ pub fn cmd_run_web(args: &[String]) -> Result<(), String> {
     }
 
     let stop = install_ctrlc_flag()?;
-    // Never enable 1000 Hz `WM_INPUT` on the WebView2 STA thread; sample cursor on the paced
-    // tick below so WebView2 COM messages never trigger an unbounded `evaluate_script` storm.
+    // Enable button and wheel capture only after an interactive page registers.
+    // Continuous cursor movement stays on the paced WebView2 tick.
     let ready_event = parse_str_flag(flag_args, "--ready-event").map(str::to_string);
     let span_all = has_flag(flag_args, "--span");
     let mut host = DesktopHost::new(DesktopHostConfig {
@@ -203,6 +205,16 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
 <body>
 <div id="status">Loading WE API shim...</div>
 <script>
+  const events = [];
+  for (const type of ["pointermove", "mousemove", "pointerdown", "pointerup", "click", "wheel"]) {
+    document.body.addEventListener(type, e => {
+      events.push(type);
+      if (type === "wheel" && e.deltaY > 0 &&
+          events.join(",").includes("pointermove,mousemove,pointerdown,pointerup,click,wheel")) {
+        window.wallpaperRequestRandomFileForProperty("mouse_ok", () => {});
+      }
+    });
+  }
   const log = { userProps: false, generalProps: false, audio: false, media: false, randomFile: false };
   window.wallpaperPropertyListener = {
     applyUserProperties(props) { if (props && props.accent) log.userProps = true; },
@@ -279,6 +291,8 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
     let start = Instant::now();
     let mut saw_dom_ready = false;
     let mut saw_random_req = false;
+    let mut saw_mouse = false;
+    let mut mouse_listener = false;
     let mut pushed_live_events = false;
 
     while start.elapsed() < Duration::from_secs(seconds) {
@@ -286,8 +300,11 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
         for msg in view.pump_ipc() {
             match msg {
                 WebIpcMessage::DomReady => saw_dom_ready = true,
-                WebIpcMessage::ListenerRegistered { .. } => {}
-                WebIpcMessage::RequestRandomFile { .. } => saw_random_req = true,
+                WebIpcMessage::ListenerRegistered { kind } => mouse_listener |= kind == "mouse",
+                WebIpcMessage::RequestRandomFile { property_name, .. } => {
+                    saw_mouse |= property_name == "mouse_ok";
+                    saw_random_req |= property_name == "bg_folder";
+                }
             }
         }
         if saw_dom_ready && !pushed_live_events {
@@ -301,7 +318,15 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
                 artist: "frame-rust".to_string(),
                 ..MediaPropertiesEvent::default()
             });
-            let _ = view.forward_mouse_move(100, 120);
+            for event in [
+                WebMouseEvent::Move,
+                WebMouseEvent::LeftDown,
+                WebMouseEvent::LeftUp,
+                WebMouseEvent::Wheel(-120),
+            ] {
+                view.forward_mouse((100, 120), event)
+                    .map_err(|e| e.to_string())?;
+            }
         }
         host.wait_for_events(50);
     }
@@ -310,6 +335,11 @@ body { margin: 0; background: #101828; color: #e2e8f0; font-family: sans-serif; 
     drop(host);
     let _ = fs::remove_dir_all(&tmp);
 
+    if !saw_mouse || !mouse_listener {
+        return Err(format!(
+            "WebView2 mouse smoke test failed: dom_ready={saw_dom_ready}, registered={mouse_listener}, mouse_events={saw_mouse}"
+        ));
+    }
     println!(
         "WebView2 live shim smoke test completed in {:.2}s: dom_ready={saw_dom_ready}, random_file_ipc={saw_random_req}, pushed_audio_and_media={pushed_live_events}",
         start.elapsed().as_secs_f32()
@@ -339,6 +369,27 @@ fn push_full_media_snapshot(view: &WebWallpaperView, snap: &MediaMetadataSnapsho
         position: snap.position_sec,
         duration: snap.duration_sec,
     });
+}
+
+fn route_mouse(
+    views: &mut HashMap<String, WebWallpaperView>,
+    cursor: Option<&CursorSnapshot>,
+    event: WebMouseEvent,
+) {
+    for (name, view) in views {
+        if view.is_paused() {
+            continue;
+        }
+        let result = match cursor {
+            Some(c) if c.over_desktop && c.monitor_device == *name => {
+                view.forward_mouse(c.local_px, event)
+            }
+            _ => view.mouse_leave(),
+        };
+        if let Err(err) = result {
+            eprintln!("Web mouse warning on {name}: {err}");
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -374,7 +425,7 @@ fn run_web_event_loop(
     let mut media_rev = 0u64;
     let mut timeline_rev = 0u64;
     let mut sent_silent_audio = true;
-    let mut last_cursor_sent: Option<(String, i32, i32)> = None;
+    let mut capture_requested = false;
     let mut was_all_paused = false;
     let mut did_post_load_trim = false;
 
@@ -447,12 +498,31 @@ fn run_web_event_loop(
                 .is_some_and(OtherAudioMonitor::is_other_app_playing);
             let eff_muted = muted || ev.app_rule_mute || other_audio_active;
             for (name, view) in views.iter_mut() {
-                let _ = view.pump_ipc();
+                for message in view.pump_ipc() {
+                    if !capture_requested
+                        && matches!(message, WebIpcMessage::ListenerRegistered { kind } if kind == "mouse")
+                    {
+                        capture_requested = true;
+                        if let Err(err) = host.enable_mouse_actions() {
+                            eprintln!("Web mouse capture unavailable: {err}");
+                        }
+                    }
+                }
                 let should_pause = ev.pause_states.get(name).is_some_and(|r| r.is_paused());
                 if let Err(err) = view.set_paused(should_pause) {
                     eprintln!("Web pause warning on {name}: {err}");
                 }
                 view.set_muted(eff_muted);
+            }
+
+            // Deliver discrete events in order, even when a tap fits between two ticks.
+            for (cursor, action) in &ev.mouse_actions {
+                let event = match *action {
+                    MouseAction::LeftDown => WebMouseEvent::LeftDown,
+                    MouseAction::LeftUp => WebMouseEvent::LeftUp,
+                    MouseAction::Wheel(delta) => WebMouseEvent::Wheel(delta),
+                };
+                route_mouse(views, cursor.as_ref(), event);
             }
 
             // Lazily start WASAPI loopback / SMTC even if `project.json` omitted
@@ -507,31 +577,7 @@ fn run_web_event_loop(
         let now = Instant::now();
         next_tick = (next_tick + tick_interval).max(now);
 
-        if let Some(cursor) = host.sample_cursor_now()
-            && cursor.over_desktop
-            && let Some(view) = views.get(&cursor.monitor_device)
-            && !view.is_paused()
-        {
-            let unchanged = last_cursor_sent.as_ref().is_some_and(|(m, x, y)| {
-                *x == cursor.local_px.0 && *y == cursor.local_px.1 && m == &cursor.monitor_device
-            });
-            if !unchanged {
-                let _ = view.forward_mouse_move(cursor.local_px.0, cursor.local_px.1);
-                if let Some((m, x, y)) = last_cursor_sent.as_mut() {
-                    if m != &cursor.monitor_device {
-                        m.clone_from(&cursor.monitor_device);
-                    }
-                    *x = cursor.local_px.0;
-                    *y = cursor.local_px.1;
-                } else {
-                    last_cursor_sent = Some((
-                        cursor.monitor_device.clone(),
-                        cursor.local_px.0,
-                        cursor.local_px.1,
-                    ));
-                }
-            }
-        }
+        route_mouse(views, host.sample_cursor_now(), WebMouseEvent::Move);
 
         if let Some(ref audio) = audio_capture
             && !events.all_monitors_paused()

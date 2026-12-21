@@ -13,4 +13,6 @@ frame-scene = { path = "../scene" }
 raw-window-handle = "0.6.2"
 serde_json = "1.0.157"
 tracing = "0.1.44"
+webview2-com = "0.39.1"
+windows-core = "0.62.2"
 wry = { version = "0.58.2", default-features = false, features = ["os-webview", "devtools"] }
